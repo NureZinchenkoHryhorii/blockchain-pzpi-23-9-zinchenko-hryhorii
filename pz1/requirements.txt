@@ -1,0 +1,6 @@
+cryptography==46.0.3
+fastapi==0.121.3
+httpx==0.28.1
+matplotlib==3.10.7
+pytest==8.4.2
+uvicorn==0.38.0
