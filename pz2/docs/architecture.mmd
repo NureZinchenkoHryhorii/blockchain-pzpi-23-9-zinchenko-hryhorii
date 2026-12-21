@@ -1,0 +1,8 @@
+flowchart TB
+    W["React і MetaMask"] -->|Читання та транзакції| C["Crowdfunding"]
+    C -->|ICreatorRegistry.isCreator| R["CreatorRegistry"]
+    C -->|IRewardToken.mint| T["RewardToken ERC-20"]
+    C & R & T -->|Події| RPC["Anvil / Sepolia"]
+    RPC -->|RPC: події та хеші блоків| I["Індексатор подій"]
+    I -->|Атомарний запис| S[("Стан і checkpoint")]
+    I -->|API історії| H["React: історія операцій"]

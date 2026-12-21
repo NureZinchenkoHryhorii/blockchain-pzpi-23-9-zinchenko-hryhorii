@@ -1,0 +1,18 @@
+stateDiagram-v2
+    state "Активна" as Active
+    state "Успішна" as Successful
+    state "Неуспішна" as Failed
+    state "Виплачено" as Paid
+    [*] --> Active: Створення автором
+    Active --> Successful: Дедлайн настав і зібрано щонайменше ціль
+    Active --> Failed: Дедлайн настав і зібрано менше цілі
+    Successful --> Paid: Автор забирає ETH
+    note right of Active
+        Внески доступні до дедлайну
+    end note
+    note right of Failed
+        Вкладник забирає власний внесок
+    end note
+    note left of Paid
+        CFW доступний в обох успішних станах
+    end note
