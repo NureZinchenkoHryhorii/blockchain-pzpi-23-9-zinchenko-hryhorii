@@ -40,6 +40,8 @@ npm.cmd run indexer
 node scripts/integration.mjs runtime/integration-evidence
 ```
 
+Автоматизований прогін на Anvil перевіряє повідомлення dApp для `ZeroContribution`. Під час оцінки газу контракт відхиляє внесок 0 ETH. Браузер показує «Введіть суму внеску більше нуля.». Транзакція з нульовим внеском не транслюється. Скрипт зберігає `anvil-dapp-error.json` та `screenshots/22_anvil_dapp_readable_error.png`.
+
 ## Перевірки
 
 ```powershell
@@ -58,16 +60,36 @@ node scripts/render-diagrams.mjs
 
 ## Sepolia
 
+Для роботи з підтвердженим розгортанням використайте публічну конфігурацію з трьома адресами та квитанціями.
+
+```powershell
+$env:CROWDFUND_CHAIN_ID = '11155111'
+$env:CROWDFUND_RPC_URL = 'https://ethereum-sepolia-rpc.publicnode.com'
+$env:CROWDFUND_DEPLOYMENT = 'deployments/sepolia-public.json'
+npm.cmd run indexer
+```
+
+В іншому PowerShell з каталогу `pz2/` запустіть `npm.cmd run dev`. [Публічні адреси й квитанції](deployments/sepolia-public.json)
+
+### Нове тестове розгортання
+
 Потрібні RPC Sepolia, окремий тестовий акаунт з **Sepolia ETH** та за потреби API-ключ Etherscan. Створіть захищений локальний keystore через `cast wallet import crowdfund-sepolia --interactive` і завантажте налаштування у поточний сеанс PowerShell через змінні з [прикладу](.env.example). `CROWDFUND_ADMIN` має бути адресою підписувача з keystore. `CROWDFUND_INITIAL_CREATOR` необов’язкова.
 
 ```powershell
-.\scripts\Deploy.ps1 -Network Sepolia -Account crowdfund-sepolia -Verify
+.\scripts\Sepolia.ps1 -Action Preflight
+.\scripts\Deploy.ps1 -Network Sepolia -Account crowdfund-sepolia
+.\scripts\Sepolia.ps1 -Action Verify
+Remove-Item Env:CROWDFUND_DEPLOYMENT -ErrorAction SilentlyContinue
 $env:CROWDFUND_CHAIN_ID = '11155111'
 $env:CROWDFUND_RPC_URL = $env:SEPOLIA_RPC_URL
 npm.cmd run indexer
 ```
 
-Скрипт перевіряє chain ID, а Solidity-скрипт приймає тільки Anvil або Sepolia. RPC з обліковими даними належить бекенду індексатора. Публічний API повертає лише chain ID, перший блок і адреси. Результати Sepolia, посилання на код і фактичні квитанції з’являться після розгортання та підтвердження верифікації.
+Скрипт перевіряє chain ID, а Solidity-скрипт приймає тільки Anvil або Sepolia. RPC з обліковими даними належить бекенду індексатора. Публічний API повертає лише chain ID, перший блок і адреси. Якщо розгортання Sepolia вже підтверджено квитанціями, запускайте тільки `Sepolia.ps1 -Action Verify`. Для цього потрібні Standard JSON-файли відповідного розгортання.
+
+[Покроковий сценарій Sepolia й офіційного MetaMask](docs/sepolia-runbook.md) описує повторне використання налаштувань LR2, оцінку gas, окрему верифікацію та ручну перевірку обох кампаній.
+
+Фактичний ручний прогін двох акаунтів в офіційному MetaMask завершено. У Sepolia підтверджено 11 транзакцій та 12 подій проєкту. Кампанія №1 повернула вкладнику 0,00005 Sepolia ETH. Кампанія №2 виплатила автору 0,00005 Sepolia ETH і нарахувала вкладнику 0,00005 CFW. Кампанія №0 залишалась активною до свого дедлайну. Квитанції й кадри збережено в архівах матеріалів ПЗ № 2. [Підсумковий аудит методички](docs/checklist.md)
 
 ## Документи
 

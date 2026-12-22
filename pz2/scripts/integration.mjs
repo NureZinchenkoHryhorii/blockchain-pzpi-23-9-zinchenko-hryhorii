@@ -10,9 +10,12 @@ import { Contract, Interface, JsonRpcProvider, parseEther } from "ethers";
 import { chromium } from "playwright-core";
 
 const exec = promisify(execFile);
-const rpcUrl = "http://127.0.0.1:8545";
-const site = "http://127.0.0.1:5173";
-const api = "http://127.0.0.1:8787";
+const rpcPort = Number(process.env.CROWDFUND_TEST_RPC_PORT ?? 8545);
+const webPort = Number(process.env.CROWDFUND_TEST_WEB_PORT ?? 5173);
+const indexerPort = Number(process.env.CROWDFUND_TEST_INDEXER_PORT ?? 8787);
+const rpcUrl = `http://127.0.0.1:${rpcPort}`;
+const site = `http://127.0.0.1:${webPort}`;
+const api = `http://127.0.0.1:${indexerPort}`;
 const out = resolve(process.argv[2] ?? "runtime/integration-evidence");
 const screenshots = resolve(process.argv[3] ?? join(out, "screenshots"));
 const processes = [];
@@ -72,17 +75,29 @@ async function save(name, value) {
   await writeFile(join(out, name), JSON.stringify(value, null, 2) + "\n");
 }
 
-async function attachBrowserWallet(page, account, sent, parser, initialChain = "0x7a69") {
+async function attachBrowserWallet(page, account, sent, parser, rejections, initialChain = "0x7a69") {
   await page.exposeFunction("anvilWalletRequest", async (method, params) => {
-    // All requests use this isolated loopback provider. Only the test account can send.
-    if (method === "eth_sendTransaction") {
-      assert.equal(params[0].from.toLowerCase(), account.toLowerCase());
-      const hash = await rpc.send(method, params);
-      const tx = parser.parseTransaction({ data: params[0].data, value: params[0].value ?? 0 });
-      sent.push({ action: tx?.name ?? "unknown", from: account, hash });
-      return hash;
+    try {
+      if (method === "eth_sendTransaction") {
+        assert.equal(params[0].from.toLowerCase(), account.toLowerCase());
+        const hash = await rpc.send(method, params);
+        const tx = parser.parseTransaction({ data: params[0].data, value: params[0].value ?? 0 });
+        sent.push({ action: tx?.name ?? "unknown", from: account, hash });
+        return { result: hash };
+      }
+      return { result: await rpc.send(method, params) };
+    } catch (error) {
+      // Playwright's binding copies the error message alone. Forward the actual RPC revert data separately.
+      const failure = error.info?.error;
+      if (!failure) throw error;
+      const data = typeof error.data === "string" ? error.data : failure.data;
+      if (method === "eth_estimateGas" && typeof data === "string") {
+        const call = parser.parseTransaction({ data: params[0].data, value: params[0].value ?? 0 });
+        rejections.push({ method, function: call?.name, to: params[0].to,
+          valueWei: call?.value.toString(), error: parser.parseError(data)?.name, data });
+      }
+      return { failure: { code: failure.code, message: failure.message, data } };
     }
-    return rpc.send(method, params);
   });
   await page.addInitScript(({ address, initial }) => {
     let connected = false;
@@ -106,7 +121,9 @@ async function attachBrowserWallet(page, account, sent, parser, initialChain = "
           emit("chainChanged", chainId);
           return null;
         }
-        return window.anvilWalletRequest(method, params);
+        const { result, failure } = await window.anvilWalletRequest(method, params);
+        if (failure) throw Object.assign(new Error(failure.message), failure);
+        return result;
       },
       on(name, callback) {
         if (!handlers.has(name)) handlers.set(name, new Set());
@@ -136,30 +153,72 @@ async function campaignForm(page, title, description, goal, deadline) {
   await confirm(page, "Створення кампанії");
 }
 
+async function verifyContributionError(page, crowd, account, sent, rejections) {
+  const campaign = page.locator('[data-campaign="0"]');
+  const input = campaign.getByLabel("Сума внеску (ETH)");
+  const expected = "Введіть суму внеску більше нуля.";
+  const chainId = Number(await rpc.send("eth_chainId", []));
+  assert.equal(chainId, 31337);
+  const start = { block: await rpc.getBlockNumber(), nonce: await rpc.getTransactionCount(account),
+    contributionWei: (await crowd.contributionOf(0, account)).amount.toString() };
+  const sentBefore = sent.length;
+  const rejectedBefore = rejections.length;
+
+  await input.fill("0");
+  assert.equal(await input.evaluate(field => field.validity.rangeUnderflow), true);
+  // Bypass only native form validation to exercise the contract-side error in the normal submit handler.
+  await input.evaluate(field => { field.form.noValidate = true; });
+  await campaign.getByRole("button", { name: "Зробити внесок" }).click();
+  await page.getByRole("status").getByText(expected, { exact: true }).waitFor();
+  const end = { block: await rpc.getBlockNumber(), nonce: await rpc.getTransactionCount(account),
+    contributionWei: (await crowd.contributionOf(0, account)).amount.toString() };
+  assert.deepEqual(end, start);
+  assert.equal(sent.length, sentBefore);
+  assert.equal(rejections.length, rejectedBefore + 1);
+  const rejection = rejections.at(-1);
+  assert.equal(rejection.to.toLowerCase(), (await crowd.getAddress()).toLowerCase());
+  assert.equal(rejection.function, "contribute");
+  assert.equal(rejection.valueWei, "0");
+  assert.equal(rejection.error, "ZeroContribution");
+
+  const file = "22_anvil_dapp_readable_error.png";
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: join(screenshots, file), animations: "disabled" });
+  await save("anvil-dapp-error.json", { chainId, campaignId: 0, message: expected, screenshot: file,
+    wallet: "Anvil EIP-1193", rejection, before: start, after: end, broadcastDuringCheck: sent.length - sentBefore });
+  logger("DAPP_REJECTION", { chainId, error: rejection.error, message: expected, block: end.block, broadcast: false });
+  await input.evaluate(field => { field.form.noValidate = false; });
+}
+
 async function main() {
   await mkdir(out, { recursive: true });
   await mkdir(screenshots, { recursive: true });
   await mkdir("runtime", { recursive: true });
   const scratch = await mkdtemp(resolve("runtime/integration-"));
-  for (const port of [8545, 5173, 8787]) assert(!(await isOpen(port)), `Порт ${port} зайнятий`);
+  const ports = [rpcPort, webPort, indexerPort];
+  assert(new Set(ports).size === 3 && ports.every(port => Number.isInteger(port) && port > 0 && port < 65536));
+  for (const port of ports) assert(!(await isOpen(port)), `Порт ${port} зайнятий`);
   if (!process.env.FOUNDRY_SOLC && existsSync(".tools/solc.exe")) process.env.FOUNDRY_SOLC = resolve(".tools/solc.exe");
-  start("anvil", ["--port", "8545", "--host", "127.0.0.1", "--chain-id", "31337", "--accounts", "3", "--silent"], "anvil.log");
-  const accounts = await waitFor(async () => (await isOpen(8545)) && rpc.send("eth_accounts", []), "Anvil");
+  start("anvil", ["--port", String(rpcPort), "--host", "127.0.0.1", "--chain-id", "31337", "--accounts", "3", "--silent"], "anvil.log");
+  const accounts = await waitFor(async () => (await isOpen(rpcPort)) && rpc.send("eth_accounts", []), "Anvil");
   const [creator, backer] = accounts;
   const env = { ...process.env, CROWDFUND_CHAIN_ID: "31337", CROWDFUND_ADMIN: creator,
     CROWDFUND_INITIAL_CREATOR: creator, CROWDFUND_RPC_URL: rpcUrl };
   const deploy = await exec("forge", ["script", "script/Deploy.s.sol:Deploy", "--rpc-url", rpcUrl,
     "--sender", creator, "--unlocked", "--broadcast", "--offline"], { env, windowsHide: true });
   await writeFile(join(out, "anvil-deploy.log"), deploy.stdout + deploy.stderr);
-  await exec(process.execPath, ["scripts/export-deployment.mjs", "31337"]);
-  const config = JSON.parse(await readFile("deployments/31337.json", "utf8"));
+  const deploymentFile = join(scratch, "deployment.json");
+  await exec(process.execPath, ["scripts/export-deployment.mjs", "31337", deploymentFile]);
+  const config = JSON.parse(await readFile(deploymentFile, "utf8"));
   await save("anvil-deployment.json", config);
   logger("DEPLOY", { chainId: config.chainId, addresses: config.addresses, receipts: config.receipts.length });
 
-  const indexerEnv = { ...env, INDEXER_STATE: join(scratch, "events.json") };
+  const indexerEnv = { ...env, CROWDFUND_DEPLOYMENT: deploymentFile, INDEXER_PORT: String(indexerPort),
+    INDEXER_CONFIRMATIONS: "0", INDEXER_STATE: join(scratch, "events.json") };
   let indexer = start(process.execPath, ["indexer/server.mjs"], "indexer-service.log", indexerEnv);
   await waitFor(() => json(api + "/api/config"), "API індексатора");
-  start(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1"], "vite-dev.log");
+  start(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(webPort)],
+    "vite-dev.log", { ...process.env, VITE_INDEXER_URL: api, VITE_ANVIL_RPC_URL: rpcUrl });
   await waitFor(async () => (await fetch(site)).ok, "сервер Vite");
 
   const chrome = process.env.CHROME_PATH || [
@@ -175,8 +234,9 @@ async function main() {
   const crowd = new Contract(config.addresses.crowdfunding, abi, rpc);
   const token = new Contract(config.addresses.token, tokenAbi, rpc);
   const sent = [];
-  await attachBrowserWallet(authorPage, creator, sent, parser);
-  await attachBrowserWallet(funderPage, backer, sent, parser, "0xaa36a7");
+  const rejections = [];
+  await attachBrowserWallet(authorPage, creator, sent, parser, rejections);
+  await attachBrowserWallet(funderPage, backer, sent, parser, rejections, "0xaa36a7");
   for (const page of [authorPage, funderPage]) {
     await page.goto(site);
     await page.getByText("Anvil", { exact: true }).waitFor();
@@ -196,6 +256,8 @@ async function main() {
   await funderPage.getByRole("heading", { name: "Майстерня спільноти" }).waitFor();
   await funderPage.getByRole("heading", { name: "Збір на навчальні набори" }).waitFor();
   await screenshot(authorPage, "01_campaigns_author.png");
+
+  await verifyContributionError(funderPage, crowd, backer, sent, rejections);
 
   for (const [id, value] of [[0, "0.8"], [1, "0.1"]]) {
     const card = funderPage.locator(`[data-campaign="${id}"]`);

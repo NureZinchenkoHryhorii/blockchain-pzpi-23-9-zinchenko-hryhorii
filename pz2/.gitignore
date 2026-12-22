@@ -6,6 +6,7 @@ broadcast/
 .venv/
 runtime/
 deployments/*.json
+!deployments/sepolia-public.json
 web/dist/
 web/.env*
 !.env.example
