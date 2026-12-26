@@ -98,5 +98,3 @@ npm.cmd run indexer
 - [Контракти, функції та події](docs/contracts.md)
 - [Тести, покриття, Slither, газ і розгортання](docs/verification.md)
 - [Таблиця відповідності](docs/checklist.md)
-
-Під час розробки застосовано OpenAI Codex. Проєкт призначено для навчальних тестових мереж.
